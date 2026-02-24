@@ -1,0 +1,350 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>台形ライン（4分/8分・落ち方修正版）</title>
+<style>
+  :root{
+    --bg:#0b0b0b;
+    --panel:#141414;
+    --border:#2a2a2a;
+    --road:#121212;
+    --white:#ffffff;
+    --green:#00ff66;
+  }
+  body{
+    margin:0;
+    background:var(--bg);
+    display:flex;
+    justify-content:center;
+    padding:20px;
+    font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+    color:#fff;
+  }
+  .app{
+    width:min(900px,100%);
+    background:var(--panel);
+    border:1px solid var(--border);
+    border-radius:16px;
+    padding:16px;
+  }
+  canvas{
+    width:100%;
+    aspect-ratio:16/9;
+    display:block;
+    background:#050505;
+    border-radius:12px;
+    border:1px solid var(--border);
+  }
+  .controls{
+    display:flex;
+    gap:12px;
+    align-items:center;
+    flex-wrap:wrap;
+    margin-top:12px;
+  }
+  .box{
+    display:flex;
+    gap:10px;
+    align-items:center;
+    padding:10px 12px;
+    background:#0f0f0f;
+    border:1px solid var(--border);
+    border-radius:12px;
+  }
+  input[type="range"]{ width:220px; }
+  input[type="number"]{
+    width:90px;
+    padding:8px 10px;
+    border-radius:10px;
+    border:1px solid var(--border);
+    background:#0a0a0a;
+    color:#fff;
+  }
+  select{
+    padding:8px 10px;
+    border-radius:10px;
+    border:1px solid var(--border);
+    background:#0a0a0a;
+    color:#fff;
+  }
+  button{
+    padding:10px 14px;
+    border-radius:12px;
+    border:1px solid var(--border);
+    background:#0a0a0a;
+    color:#fff;
+    cursor:pointer;
+  }
+</style>
+</head>
+<body>
+<div class="app">
+
+<canvas id="cv" width="1280" height="720"></canvas>
+
+<div class="controls">
+  <div class="box">
+    BPM
+    <input id="bpmRange" type="range" min="30" max="240" value="120" />
+    <input id="bpmNum" type="number" min="30" max="240" value="120" />
+  </div>
+
+  <div class="box">
+    リズム
+    <select id="rhythmSel">
+      <option value="quarter">4分</option>
+      <option value="eighth">8分</option>
+    </select>
+  </div>
+
+  <button id="btn">START</button>
+</div>
+
+</div>
+
+<script>
+const cv=document.getElementById("cv");
+const ctx=cv.getContext("2d");
+const btn=document.getElementById("btn");
+const bpmRange=document.getElementById("bpmRange");
+const bpmNum=document.getElementById("bpmNum");
+const rhythmSel=document.getElementById("rhythmSel");
+
+let audioCtx=null;
+let running=false;
+let nextTime=0;
+let timer=null;
+
+// quarter: 0..3 / eighth: 0..7
+let stepIndex=0;
+let activeStep=0;
+
+const lookahead=25;
+const scheduleAhead=0.12;
+
+// 基準線（①）を緑にする短い保持
+let greenUntil=0;
+const hitHoldMs=120;
+
+function ensureAudio(){
+  if(!audioCtx) audioCtx=new (window.AudioContext||window.webkitAudioContext)();
+  if(audioCtx.state==="suspended") audioCtx.resume();
+}
+function getBpm(){
+  const v=Number(bpmNum.value);
+  return Math.min(240, Math.max(30, v||120));
+}
+function getRhythm(){
+  return rhythmSel.value; // "quarter" | "eighth"
+}
+function syncBpm(from){
+  const v = from==="range" ? bpmRange.value : bpmNum.value;
+  bpmRange.value=v;
+  bpmNum.value=v;
+}
+
+function clickSound(time,isAccent){
+  const osc=audioCtx.createOscillator();
+  const gain=audioCtx.createGain();
+  osc.type="square";
+  osc.frequency.setValueAtTime(isAccent?1600:1100,time);
+  gain.gain.setValueAtTime(0.0001,time);
+  gain.gain.exponentialRampToValueAtTime(isAccent?0.33:0.24,time+0.002);
+  gain.gain.exponentialRampToValueAtTime(0.0001,time+0.03);
+  osc.connect(gain).connect(audioCtx.destination);
+  osc.start(time);
+  osc.stop(time+0.05);
+}
+
+function stepsPerBar(){
+  return (getRhythm()==="eighth") ? 8 : 4;
+}
+
+/**
+ * ★落ち方（表示順）をここで固定
+ * - 4分： ①(下) → 一番上 → その下 → その下 → ①…
+ *   => [0,3,2,1]
+ * - 8分： ①(下) → 一番上(=「いちと」の「と」) → その下… → ②の「と」… → ①…
+ *   => [0,7,6,5,4,3,2,1]
+ *
+ * ここでの index は「下=0, 上へ行くほど大きい」(0..lineCount-1)
+ */
+function visualOrder(){
+  return (getRhythm()==="eighth")
+    ? [0,7,6,5,4,3,2,1]
+    : [0,3,2,1];
+}
+
+/** step(0..3/7) を、どの線を光らせるか(表示index)へ変換 */
+function stepToVisualIndex(step){
+  const order = visualOrder();
+  return order[step % order.length];
+}
+
+/** 8分時：偶数step(表)だけ①②③④ラベルを付与。裏(と)はラベル無し */
+function buildLabelMap(){
+  const rhythm=getRhythm();
+  const map = new Map(); // key: visualIndex, value: label string
+  if(rhythm==="quarter"){
+    // 下=①, 上へ②③④（ただし落ち順は別）
+    map.set(0,"①");
+    map.set(1,"④");
+    map.set(2,"③");
+    map.set(3,"②");
+    return map;
+  }
+  // eighth
+  const labels=["①","②","③","④"];
+  // 表(0,2,4,6)が①②③④
+  for(let k=0;k<4;k++){
+    const stepEven = k*2; // 0,2,4,6
+    const v = stepToVisualIndex(stepEven);
+    map.set(v, labels[k]);
+  }
+  return map;
+}
+
+function scheduleStep(time,step){
+  const rhythm=getRhythm();
+  const isAccent = (stepToVisualIndex(step) === 0); // 基準線に来たときだけアクセント
+  clickSound(time,isAccent);
+
+  const delayMs=Math.max(0,(time-audioCtx.currentTime)*1000);
+  setTimeout(()=>{
+    activeStep = step;
+    if(isAccent) greenUntil = performance.now() + hitHoldMs;
+  },delayMs);
+}
+
+function scheduler(){
+  const bpm=getBpm();
+  const spb=60/bpm;
+  const stepDur = (getRhythm()==="eighth") ? (spb/2) : spb;
+
+  while(nextTime<audioCtx.currentTime+scheduleAhead){
+    scheduleStep(nextTime,stepIndex);
+    nextTime += stepDur;
+    stepIndex = (stepIndex + 1) % stepsPerBar();
+  }
+}
+
+function start(){
+  ensureAudio();
+  running=true;
+  stepIndex=0;
+  activeStep=0;
+  nextTime=audioCtx.currentTime+0.1;
+  timer=setInterval(scheduler,lookahead);
+  scheduler();
+}
+
+function stop(){
+  running=false;
+  clearInterval(timer);
+}
+
+btn.onclick=()=>{
+  if(!running){ start(); btn.textContent="STOP"; }
+  else{ stop(); btn.textContent="START"; }
+};
+
+bpmRange.addEventListener("input",()=>syncBpm("range"));
+bpmNum.addEventListener("input",()=>syncBpm("num"));
+
+// 再生中にリズム切替した場合、次のスケジュールから自然に反映
+rhythmSel.addEventListener("change",()=>{
+  if(!running) return;
+  stepIndex=0;
+  activeStep=0;
+  nextTime=audioCtx.currentTime+0.05;
+});
+
+function lerp(a,b,t){return a+(b-a)*t;}
+function clamp(x,a,b){return Math.max(a,Math.min(b,x));}
+
+function draw(){
+  const w=cv.width,h=cv.height;
+  ctx.clearRect(0,0,w,h);
+
+  const topW=w*0.25;
+  const bottomW=w*0.75;
+  const topY=h*0.10;
+  const bottomY=h*0.92;
+  const cx=w/2;
+
+  ctx.fillStyle="#050505";
+  ctx.fillRect(0,0,w,h);
+
+  // 台形
+  ctx.beginPath();
+  ctx.moveTo(cx-topW/2,topY);
+  ctx.lineTo(cx+topW/2,topY);
+  ctx.lineTo(cx+bottomW/2,bottomY);
+  ctx.lineTo(cx-bottomW/2,bottomY);
+  ctx.closePath();
+  ctx.fillStyle="#121212";
+  ctx.fill();
+
+  function roadWAtY(y){
+    const t=clamp((y-topY)/(bottomY-topY),0,1);
+    return lerp(topW,bottomW,t);
+  }
+
+  const rhythm = getRhythm();
+  const lineCount = (rhythm==="eighth") ? 8 : 4;
+
+  // 下=0, 上=lineCount-1 の等間隔
+  const ys = [];
+  for(let i=0;i<lineCount;i++){
+    const t = (lineCount===1) ? 0 : (i/(lineCount-1));
+    ys.push( lerp(bottomY, topY, t) ); // i=0 bottom, i=max top
+  }
+
+  const labelMap = buildLabelMap();
+  const activeVisual = stepToVisualIndex(activeStep);
+
+  ctx.textAlign="center";
+  ctx.textBaseline="bottom";
+  ctx.font="bold 34px sans-serif";
+
+  for(let i=0;i<lineCount;i++){
+    const y=ys[i];
+    const rw=roadWAtY(y);
+    const xL=cx-rw/2;
+    const xR=cx+rw/2;
+
+    const isBaseline = (i===0);
+    const isActive   = (i===activeVisual);
+
+    // 線色
+    if(isBaseline){
+      const green = performance.now() < greenUntil;
+      ctx.strokeStyle = green ? "#00ff66" : "#ffffff";
+      ctx.lineWidth   = green ? 10 : 6;
+    }else{
+      ctx.strokeStyle = isActive ? "#ffffff" : "#121212";
+      ctx.lineWidth   = 6;
+    }
+
+    ctx.beginPath();
+    ctx.moveTo(xL,y);
+    ctx.lineTo(xR,y);
+    ctx.stroke();
+
+    // ラベル（8分の「と」には表示しない）
+    const label = labelMap.get(i) || "";
+    if(label){
+      // 表拍ラベルだけ：アクティブ時に白、それ以外はグレー
+      ctx.fillStyle = isActive ? "#ffffff" : "#666666";
+      ctx.fillText(label, cx, y-10);
+    }
+  }
+
+  requestAnimationFrame(draw);
+}
+draw();
+</script>
+</body>
+</html>
